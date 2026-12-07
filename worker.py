@@ -250,6 +250,8 @@ def main():
     h = hashlib.sha256(json.dumps({k: v for k, v in r.items() if k != "generated"}, sort_keys=True).encode()).hexdigest()
     hp = os.path.join(STATE, "last_bench.sha")
     old = open(hp).read().strip() if os.path.exists(hp) else ""
+    if os.environ.get("NO_UPLOAD"):
+        log("NO_UPLOAD set: not uploading"); return
     if old != h or os.environ.get("FORCE_UPLOAD"):
         blobstore.put("bench.json", body, max_age=60)
         open(hp, "w").write(h)
