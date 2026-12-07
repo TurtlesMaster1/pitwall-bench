@@ -128,6 +128,7 @@ def score_race(rid):
                 except ValueError:
                     pass
         m = bench.race_metrics(tmp)
+        m["race_id"] = rid   # race_metrics names it after its folder, which here is a temp dir
         out = os.path.join(RACES, rid)
         os.makedirs(out, exist_ok=True)
         save(os.path.join(out, "bench_race.json"), m)
@@ -149,8 +150,12 @@ def build_bench(reloads, marks):
             if not os.path.exists(os.path.join(src, "bench_race.json")):
                 continue
             os.makedirs(dst)
-            for f in ("bench_race.json", "results.json"):
-                shutil.copy(os.path.join(src, f), dst)
+            shutil.copy(os.path.join(src, "results.json"), dst)
+            br = load(os.path.join(src, "bench_race.json"), {})
+            if br.get("race_id") != rid:   # repair races saved under a temp-folder id (6 Dec bug: negative race results)
+                br["race_id"] = rid
+                save(os.path.join(src, "bench_race.json"), br)
+            save(os.path.join(dst, "bench_race.json"), br)
             open(os.path.join(dst, "done.flag"), "w").close()
             colors = load(os.path.join(src, "colors.json"), {})
             with gzip.open(os.path.join(dst, "replay_0.json.gz"), "wt") as f:   # header line: colours for bench.py
