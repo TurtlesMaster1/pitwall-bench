@@ -49,7 +49,7 @@ def save(p, obj):
 
 def add_reloads(reloads, events, src):
     keys = {(r["owner"], round(r["w"])) for r in reloads}
-    n = 0
+    added = []
     for e in events:
         t = e.get("text", "")
         if e.get("kind") != "reload" or not e.get("w") or "queued during the session" in t:
@@ -58,9 +58,49 @@ def add_reloads(reloads, events, src):
         if any(k[0] == o and abs(k[1] - w) < 5 for o, w in keys):
             continue
         keys.add(k)
-        reloads.append({"id": "%s-%s" % (src, e.get("id")), "w": e["w"], "owner": k[0], "text": t})
-        n += 1
-    return n
+        rec = {"id": "%s-%s" % (src, e.get("id")), "w": e["w"], "owner": k[0], "text": t}
+        reloads.append(rec)
+        added.append(rec)
+    return added
+
+
+def send_pushes(new):
+    """Web Push to every subscribed browser for uploads seen in the last 30 min (env VAPID_PRIVATE, PUSH_SUBS_PATH)."""
+    priv, path = os.environ.get("VAPID_PRIVATE"), os.environ.get("PUSH_SUBS_PATH")
+    fresh = [r for r in new if time.time() - r["w"] < 1800]
+    if not fresh or not priv or not path:
+        return
+    try:
+        from pywebpush import webpush, WebPushException
+    except ImportError:
+        log("pywebpush missing: no pushes"); return
+    subs = blobstore.get_json(path, default=[]) or []
+    if not subs:
+        return
+    dead = set()
+    for r in fresh:
+        o = r["owner"]
+        mid = "mid-session" in r.get("text", "")
+        payload = json.dumps({"title": "%s uploaded a new script%s" % (o[:1].upper() + o[1:], " mid-race" if mid else ""),
+                              "body": "It's a new model on the PITWALL Benchmarks page.", "tag": "pw-upload-" + o, "url": "/#bench"})
+        for s in subs:
+            if s["endpoint"] in dead:
+                continue
+            try:
+                webpush(subscription_info={"endpoint": s["endpoint"], "keys": s["keys"]}, data=payload,
+                        vapid_private_key=priv, vapid_claims={"sub": "mailto:noreply@pitwall.invalid"}, ttl=1800, timeout=10)
+            except WebPushException as e:
+                code = getattr(getattr(e, "response", None), "status_code", None)
+                if code in (404, 410):
+                    dead.add(s["endpoint"])
+                else:
+                    log("push failed:", code, str(e)[:120])
+            except Exception as e:
+                log("push error:", repr(e)[:120])
+    log("pushed", len(fresh), "upload(s) to", len(subs) - len(dead), "browser(s)")
+    if dead:
+        blobstore.put_json(path, [s for s in subs if s["endpoint"] not in dead], max_age=60)
+        log("removed", len(dead), "expired subscription(s)")
 
 
 def score_race(rid):
@@ -151,13 +191,15 @@ def main():
     reloads = load(os.path.join(STATE, "reloads.json"), [])
     gone = set(load(os.path.join(STATE, "gone.json"), []))
     changed = False
+    new_reloads = []
     # 1) deploy events from the live buffer (~200 events; the server's ids reset on restarts, so dedupe by owner+time)
     try:
         snap = get("/api/snapshot?since=1", timeout=20)
-        n = add_reloads(reloads, snap.get("events") or [], "buf")
-        if n:
-            log("new deploys from live buffer:", n)
+        added = add_reloads(reloads, snap.get("events") or [], "buf")
+        if added:
+            log("new deploys from live buffer:", len(added))
             changed = True
+            new_reloads += added
     except Exception as e:
         log("snapshot failed:", repr(e))
     # 2) finished races not scored yet
@@ -177,7 +219,7 @@ def main():
             m = score_race(rid)
             if m:
                 ev = load(os.path.join(RACES, rid, "events_reload.json"), [])
-                add_reloads(reloads, ev, "race")
+                new_reloads += add_reloads(reloads, ev, "race")
                 log("scored", rid)
                 changed = True
         except urllib.error.HTTPError as e:
@@ -190,6 +232,10 @@ def main():
             log("race", rid, "failed:", repr(e))
     save(os.path.join(STATE, "reloads.json"), reloads)
     save(os.path.join(STATE, "gone.json"), sorted(gone))
+    try:
+        send_pushes(new_reloads)
+    except Exception as e:
+        log("pushes failed:", repr(e))
     # 3) manual version marks (meta.json, written by the site); read every tick but cheap
     meta = blobstore.get_json("meta.json", default={}) or {}
     save(os.path.join(STATE, "meta.json"), meta)
