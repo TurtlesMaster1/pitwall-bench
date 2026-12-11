@@ -235,6 +235,7 @@ def build(verbose=False):
         latest_ver[md["owner"]] = max(latest_ver.get(md["owner"], -1), md["ver"])
     prev_lab = {}
     prev_sc = {}   # owner -> scores of its previous version (the prior for its next version)
+    prev_disp = {}   # owner -> its newest version's scores as shown (what a pending, unraced version carries over)
     for md in sorted(models.values(), key=lambda md: (md["owner"], md["ver"])):
         # shrink toward a prior: the team's previous version if it has one, else the field average.
         # A model with n races counts as n of its own + PRIOR_RACES of the prior.
@@ -248,12 +249,21 @@ def build(verbose=False):
         if md["s"]["engagement"]:   # engagement pools every pass across races, plus PRIOR_RACES of traffic at the prior rate
             raw["engagement"] = round(100.0 * pm / (pm + pl), 2) if pm + pl else None
             md["s"]["engagement"] = [100.0 * (pm + 2 * A_PASS * prior["engagement"] / 100.0) / (pm + pl + 2 * A_PASS)] * len(md["s"]["engagement"])
-        sc = {k: (round((sum(v) + PRIOR_RACES * prior[k]) / (len(v) + PRIOR_RACES), 2) if v and k != "engagement" else (round(v[0], 2) if v else None)) for k, v in md["s"].items()}
-        prev_sc[md["owner"]] = sc
+        # A benchmark the model never produced (every race a DNQ / too few laps) counts 0 for each of its races,
+        # shrunk toward the prior like every other score. It used to be a hard 0 in the index (no shrinkage), so one
+        # DNQ race dropped a version from ~55 to ~20 while a 0-race pending version kept its full prior.
+        nr = len(md["races"])
+        sc = {k: (round((sum(v) + PRIOR_RACES * prior[k]) / (len(v) + PRIOR_RACES), 2) if v and k != "engagement"
+                  else round(v[0], 2) if v
+                  else round(PRIOR_RACES * prior[k] / (nr + PRIOR_RACES), 2)) for k, v in md["s"].items()}
+        # the next version's prior: this version's real scores; a benchmark it never produced passes its own prior on
+        # (the zero fill is a penalty for this version only, it must not drag the team's later versions down)
+        prev_sc[md["owner"]] = {k: (sc[k] if v else prior[k]) for k, v in md["s"].items()}
+        prev_disp[md["owner"]] = sc
         prev_lab[md["owner"]] = "v%d" % md["ver"]
         n = {k: len(v) for k, v in md["s"].items()}
         have = [v for v in sc.values() if v is not None]
-        # the index needs every benchmark; a team that never made a race gets race benchmarks of 0 for the index
+        # the index needs every benchmark (missing ones were filled above: 0 per race, shrunk toward the prior)
         idx_parts = [sc[k] if sc[k] is not None else 0.0 for k, _ in BENCH]
         out.append({"id": md["id"], "owner": md["owner"], "ver": md["ver"], "since": md["since"],
                     "latest": md["ver"] == latest_ver[md["owner"]],
@@ -267,7 +277,7 @@ def build(verbose=False):
         ver = len(ws)
         if ow not in prev_sc or ver <= latest_ver.get(ow, -1):
             continue
-        sc = dict(prev_sc[ow])
+        sc = dict(prev_disp[ow])
         idx_parts = [sc[k] if sc.get(k) is not None else 0.0 for k, _ in BENCH]
         for r in out:
             if r["owner"] == ow:
