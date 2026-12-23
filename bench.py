@@ -3,23 +3,23 @@
 A new model starts every time the owner deploys code (server "reload" event, logged by recorder.py into
 data/reloads.jsonl). Races before deploy tracking began are pooled into "v0".
 
-Benchmarks (0-100, higher is better), averaged over the model's races:
-  quali        100 x pole / team's best quali lap                          (every team that set a time)
-  race_pace    100 x race fastest lap / team's best race lap                (teams in the race)
-  engagement   wheel-to-wheel passes won share, (made+1)/(made+lost+2)      (from 10 Hz replay positions)
-  clean        100 x exp(-incidents per 10 race laps / 2.5)                 (contacts, wall hits, tows, penalties)
-Driving Index = mean of the four.
+Driving Index (v4) = chance of finishing ahead of a team on the current grid, from a rating fitted over all races.
+The four skill scores use the same fit on other outcomes and explain the index; they are not averaged into it:
+  quali        faster qualifying lap                   race_pace    faster best race lap
+  engagement   larger share of wheel-to-wheel passes   clean        fewer incidents per lap
+See rating.py for the model and backtest.py for how it was tested.
 Per-race metrics are cached in data/<race>/bench_race.json.
 """
 import gzip, json, math, os, re, sys, time
+
+import rating
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 OUT = os.path.join(HERE, "bench.json")
 METRIC_VER = 3
-BENCH_VERSION = 3   # v1: plain per-race averages; v2: shrinkage toward field average + pooled engagement; v3: + race result benchmark, new versions shrink toward the team's previous version (6 Dec 2026)
-PRIOR_RACES = 5   # shrinkage weight: small samples pulled toward the field average
-BENCH = [("result", "Race result"), ("quali", "Qualifying"), ("race_pace", "Race pace"), ("engagement", "Engagement"), ("clean", "Clean racing")]
+BENCH_VERSION = 4   # v1 per-race averages; v2 shrinkage; v3 + race result, prior = previous version; v4 learned, opponent-adjusted ratings (22 Dec 2026)
+BENCH = [("quali", "Qualifying"), ("race_pace", "Race pace"), ("engagement", "Racecraft"), ("clean", "Clean racing")]
 
 QUALI_RE = re.compile(r"^QUALI (\S+): (?:(\d+):)?(\d+(?:\.\d+)?)$")
 CONTACT_RE = re.compile(r"^Contact: (\S+) × (\S+)")
@@ -200,94 +200,66 @@ def build(verbose=False):
     p = os.path.join(DATA, "reloads_since.txt")
     if os.path.exists(p):
         track_from = float(open(p).read().strip() or 0) or None
-    models = {}
+    rows_of = {}
     for m in races:
         try:
-            nrows = len(json.load(open(os.path.join(DATA, m["race_id"], "results.json")))["results"].get("rows") or [])
-        except (OSError, ValueError):
-            nrows = 0
+            rows_of[m["race_id"]] = json.load(open(os.path.join(DATA, m["race_id"], "results.json")))["results"].get("rows") or []
+        except (OSError, ValueError, KeyError):
+            rows_of[m["race_id"]] = []
+    races = [m for m in races if m.get("w") is not None]
+
+    def version_of(ow, m):
+        return sum(1 for w in reloads.get(ow, []) if w < m["w"])
+
+    # what each model actually did, in plain units (the scores come from rating.py)
+    models, entered = {}, set()
+    for m in races:
+        fastest = min((r["best"] for r in rows_of[m["race_id"]] if r.get("best")), default=None)
         for ow, rec in m["owners"].items():
-            # race result: best car's finishing position, P1 = 100 .. last = 0; DNQ / no classified car = 0
-            ps = [p for p in rec.get("pos", []) if p]
-            rec = dict(rec, result=(max(100.0 * (nrows - p) / max(1, nrows - 1) for p in ps) if ps else 0.0))
-            ws = reloads.get(ow, [])
-            ver = sum(1 for w in ws if w < m["w"])
-            key = "%s/v%d" % (ow, ver)
-            md = models.setdefault(key, {"id": key, "owner": ow, "ver": ver, "since": ws[ver - 1] if ver else None,
-                                         "races": [], "s": {k: [] for k, _ in BENCH}, "pm": 0, "pl": 0, "inc": 0, "pos": []})
+            ver = version_of(ow, m)
+            entered.add(ow)
+            md = models.setdefault((ow, ver), {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0})
             md["races"].append(m["race_id"])
-            for k, _ in BENCH:
-                if k in rec:
-                    md["s"][k].append(rec[k])
+            ps = [p for p in rec.get("pos", []) if p]
+            md["fin"].append(min(ps) if ps else (0 if rec.get("pos") else None))      # 0 = no car classified, None = did not qualify
+            if "quali" in rec:
+                md["q"].append(100.0 * (100.0 / rec["quali"] - 1))                      # % off pole
+            if "race_pace" in rec and fastest:
+                md["p"].append(100.0 * (100.0 / rec["race_pace"] - 1))                  # % off the race's fastest lap
             md["pm"] += rec.get("passes_made", 0); md["pl"] += rec.get("passes_lost", 0); md["inc"] += rec.get("incidents", 0)
-            md["pos"] += [p for p in rec.get("pos", [])]
-    # field average per benchmark over every (race, team) result, the prior for small samples
-    field = {}
-    for k, _ in BENCH:
-        allv = [x for md in models.values() for x in md["s"][k]]
-        field[k] = sum(allv) / len(allv) if allv else 0.0
-    ent = [rec.get("passes_made", 0) + rec.get("passes_lost", 0) for m in races for rec in m["owners"].values() if "engagement" in rec]
-    A_PASS = PRIOR_RACES * (sum(ent) / len(ent) if ent else 20) / 2
-    field["engagement"] = 50.0
-    out = []
-    latest_ver = {}
-    for md in models.values():
-        latest_ver[md["owner"]] = max(latest_ver.get(md["owner"], -1), md["ver"])
-    prev_lab = {}
-    prev_sc = {}   # owner -> scores of its previous version (the prior for its next version)
-    prev_disp = {}   # owner -> its newest version's scores as shown (what a pending, unraced version carries over)
-    for md in sorted(models.values(), key=lambda md: (md["owner"], md["ver"])):
-        # shrink toward a prior: the team's previous version if it has one, else the field average.
-        # A model with n races counts as n of its own + PRIOR_RACES of the prior.
-        prior = dict(field)
-        md["prior_from"] = prev_lab.get(md["owner"])
-        for k, v in (prev_sc.get(md["owner"]) or {}).items():
-            if v is not None:
-                prior[k] = v
-        pm, pl = md["pm"], md["pl"]
-        raw = {k: (round(sum(v) / len(v), 2) if v else None) for k, v in md["s"].items()}
-        if md["s"]["engagement"]:   # engagement pools every pass across races, plus PRIOR_RACES of traffic at the prior rate
-            raw["engagement"] = round(100.0 * pm / (pm + pl), 2) if pm + pl else None
-            md["s"]["engagement"] = [100.0 * (pm + 2 * A_PASS * prior["engagement"] / 100.0) / (pm + pl + 2 * A_PASS)] * len(md["s"]["engagement"])
-        # A benchmark the model never produced (every race a DNQ / too few laps) counts 0 for each of its races,
-        # shrunk toward the prior like every other score. It used to be a hard 0 in the index (no shrinkage), so one
-        # DNQ race dropped a version from ~55 to ~20 while a 0-race pending version kept its full prior.
-        nr = len(md["races"])
-        sc = {k: (round((sum(v) + PRIOR_RACES * prior[k]) / (len(v) + PRIOR_RACES), 2) if v and k != "engagement"
-                  else round(v[0], 2) if v
-                  else round(PRIOR_RACES * prior[k] / (nr + PRIOR_RACES), 2)) for k, v in md["s"].items()}
-        # the next version's prior: this version's real scores; a benchmark it never produced passes its own prior on
-        # (the zero fill is a penalty for this version only, it must not drag the team's later versions down)
-        prev_sc[md["owner"]] = {k: (sc[k] if v else prior[k]) for k, v in md["s"].items()}
-        prev_disp[md["owner"]] = sc
-        prev_lab[md["owner"]] = "v%d" % md["ver"]
-        n = {k: len(v) for k, v in md["s"].items()}
-        have = [v for v in sc.values() if v is not None]
-        # the index needs every benchmark (missing ones were filled above: 0 per race, shrunk toward the prior)
-        idx_parts = [sc[k] if sc[k] is not None else 0.0 for k, _ in BENCH]
-        out.append({"id": md["id"], "owner": md["owner"], "ver": md["ver"], "since": md["since"],
-                    "latest": md["ver"] == latest_ver[md["owner"]],
-                    "first": md["races"][0], "last": md["races"][-1], "n_races": len(md["races"]), "n": n,
-                    "scores": sc, "raw": raw, "prior_from": md.get("prior_from"), "index": round(sum(idx_parts) / len(idx_parts), 2) if have else None,
-                    "passes_made": md["pm"], "passes_lost": md["pl"], "incidents": md["inc"],
-                    "finishes": [p for p in md["pos"]][-20:]})
-    # deployed but not raced yet: the newest version shows up straight away with its prior (previous version's
-    # scores, which is exactly what a 0-race model scores under the shrinkage), flagged as awaiting its first race
-    for ow, ws in reloads.items():
-        ver = len(ws)
-        if ow not in prev_sc or ver <= latest_ver.get(ow, -1):
+            md["laps"] += sum(r.get("laps") or 0 for r in rows_of[m["race_id"]] if r["owner"] == ow)
+    newest = {ow: max(v for o, v in models if o == ow) for ow in entered}
+    pending = [(ow, len(ws)) for ow, ws in reloads.items() if ow in newest and len(ws) > newest[ow]]
+    nodes, grid, scores, h2h = rating.rate([(m, rows_of[m["race_id"]]) for m in races], version_of, pending)
+    latest = dict(newest, **dict(pending))
+    mean = lambda v, d=2: round(sum(v) / len(v), d) if v else None
+    out, before = [], {}
+    for ow, ver in nodes:       # sorted by team, then version
+        md = models.get((ow, ver)) or {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0}
+        s, lo, hi, strength = scores["result"].get((ow, ver)) or (None,) * 4
+        if s is None:
             continue
-        sc = dict(prev_disp[ow])
-        idx_parts = [sc[k] if sc.get(k) is not None else 0.0 for k, _ in BENCH]
-        for r in out:
-            if r["owner"] == ow:
-                r["latest"] = False
-        out.append({"id": "%s/v%d" % (ow, ver), "owner": ow, "ver": ver, "since": ws[-1], "latest": True, "pending": True,
-                    "first": None, "last": None, "n_races": 0, "n": {k: 0 for k, _ in BENCH},
-                    "scores": sc, "raw": {k: None for k, _ in BENCH}, "prior_from": prev_lab.get(ow),
-                    "index": round(sum(idx_parts) / len(idx_parts), 2),
-                    "passes_made": 0, "passes_lost": 0, "incidents": 0, "finishes": []})
-    out.sort(key=lambda r: -(r["index"] or 0))
+        ws, fin = reloads.get(ow, []), md["fin"]
+        cl = [p for p in fin if p]
+        rec = {"id": "%s/v%d" % (ow, ver), "owner": ow, "ver": ver, "since": ws[ver - 1] if ver else None,
+               "latest": ver == latest[ow], "active": ow in grid, "n_races": len(md["races"]),
+               "first": md["races"][0] if md["races"] else None, "last": md["races"][-1] if md["races"] else None,
+               "index": s, "lo": lo, "hi": hi, "strength": strength,
+               "delta": round(s - before[ow][1], 1) if ow in before and md["races"] else None,
+               "prior_from": "v%d" % before[ow][0] if ow in before else None,
+               "scores": {k: scores[k][(ow, ver)][0] for k, _ in BENCH},
+               "ci": {k: scores[k][(ow, ver)][1:3] for k, _ in BENCH},
+               "stats": {"wins": sum(1 for p in cl if p == 1), "podiums": sum(1 for p in cl if p <= 3), "best": min(cl) if cl else None,
+                         "avg_finish": mean(cl, 1), "dnq": sum(1 for p in fin if p is None), "dnf": sum(1 for p in fin if p == 0),
+                         "quali_gap": mean(md["q"]), "pace_gap": mean(md["p"]),
+                         "inc10": round(10.0 * md["inc"] / md["laps"], 2) if md["laps"] else None},
+               "passes_made": md["pm"], "passes_lost": md["pl"], "incidents": md["inc"], "finishes": fin[-20:]}
+        if not md["races"]:
+            rec["pending"] = True
+        else:
+            before[ow] = (ver, s)
+        out.append(rec)
+    out.sort(key=lambda r: -r["index"])
     # car colours per team, newest race first (replay header carries name/owner/color for every car)
     colors = {}
     for m in reversed(races):
@@ -300,9 +272,10 @@ def build(verbose=False):
                     colors.setdefault(c["owner"], c["color"])
         except (OSError, ValueError):
             pass
-        if all(md["owner"] in colors for md in out):
+        if all(r["owner"] in colors for r in out):
             break
-    res = {"bench_version": BENCH_VERSION, "generated": time.time(), "tracking_since": track_from, "prior_races": PRIOR_RACES, "field": {k: round(v, 2) for k, v in field.items()}, "colors": colors, "benchmarks": [{"key": k, "name": n} for k, n in BENCH],
+    res = {"bench_version": BENCH_VERSION, "generated": time.time(), "tracking_since": track_from, "colors": colors,
+           "benchmarks": [{"key": k, "name": n} for k, n in BENCH], "grid": grid, "active_races": rating.ACTIVE_RACES, "h2h": h2h,
            "races": [{"id": m["race_id"], "name": m.get("name"), "type": m.get("type")} for m in races],
            "models": out}
     tmp = OUT + ".tmp"
@@ -315,5 +288,5 @@ if __name__ == "__main__":
     r = build(verbose=True)
     for m in r["models"]:
         if m["latest"]:
-            print("%-16s v%-2d idx %5.1f  races %2d  %s" % (m["owner"], m["ver"], m["index"] or 0, m["n_races"],
-                  " ".join("%s=%s" % (k, m["scores"][k]) for k, _ in BENCH)))
+            print("%-16s v%-3d %5.1f [%5.1f %5.1f] races %3d %s %s" % (m["owner"], m["ver"], m["index"], m["lo"], m["hi"], m["n_races"],
+                  "grid" if m["active"] else "    ", " ".join("%s=%s" % (k, m["scores"][k]) for k, _ in BENCH)))
