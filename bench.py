@@ -9,18 +9,20 @@ The four skill scores use the same fit on other outcomes and explain the index; 
   engagement   larger share of wheel-to-wheel passes   clean        fewer incidents per lap
 F1, F2 and F3 are rated together. F2 and F3 publish results and qualifying but no replays, so racecraft and clean
 racing come from F1 races only.
+  absolute     share of the physical limit over a whole race; uses no opponent at all (absolute.py)
 See rating.py for the model and backtest.py for how it was tested.
 Per-race metrics are cached in data/<race>/bench_race.json.
 """
 import gzip, json, math, os, re, sys, time
 
+import absolute
 import rating
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 OUT = os.path.join(HERE, "bench.json")
 METRIC_VER = 3
-BENCH_VERSION = 4.1  # v1 per-race averages; v2 shrinkage; v3 + race result, prior = previous version; v4 learned, opponent-adjusted ratings (22 Dec 2026); v4.1 + F2 and F3
+BENCH_VERSION = 4.2  # v1 per-race averages; v2 shrinkage; v3 + race result, prior = previous version; v4 learned, opponent-adjusted ratings (22 Dec 2026); v4.1 + F2 and F3; v4.2 + absolute score
 BENCH = [("quali", "Qualifying"), ("race_pace", "Race pace"), ("engagement", "Racecraft"), ("clean", "Clean racing")]
 
 QUALI_RE = re.compile(r"^QUALI (\S+): (?:(\d+):)?(\d+(?:\.\d+)?)$")
@@ -152,6 +154,13 @@ def passes(d, res):
     return made, lost
 
 
+def load_json(p, default):
+    try:
+        return json.load(open(p, encoding="utf-8"))
+    except (OSError, ValueError):
+        return default
+
+
 def with_divisions(m, res):
     """(metrics, {division: rows}) for one race weekend, from the F1 metrics and the full /api/results answer.
     Adds F2 and F3 teams to the metrics. "B" is Race B, the race for teams that missed the F1 grid before divisions."""
@@ -268,12 +277,23 @@ def build(verbose=False):
                 md["p"].append(100.0 * (100.0 / rec["race_pace"] - 1))                  # % off the weekend's fastest race lap
             md["pm"] += rec.get("passes_made", 0); md["pl"] += rec.get("passes_lost", 0); md["inc"] += rec.get("incidents", 0)
             md["laps"] += sum(r.get("laps") or 0 for r in groups.get("F1", []) if r["owner"] == ow)   # incidents are only known for F1
+    # absolute score: each team's own races against a perfect lap; needs the race's ideal lap and weather
+    refs, seq = load_json(os.path.join(HERE, "history.json"), {}), {}
+    for m, _ in weekends:
+        ref = load_json(os.path.join(DATA, m["race_id"], "ref.json"), None) or refs.get(m["race_id"])
+        if not ref or not ref.get("ideal"):
+            continue
+        for ow, ys in absolute.race_scores(load_json(os.path.join(DATA, m["race_id"], "results.json"), {}), ref).items():
+            seq.setdefault(ow, []).append((version_of(ow, m), sum(ys) / len(ys)))
+    limit = {(ow, v): x for ow, s in seq.items() for v, x in absolute.rate(s).items()}
     newest = {ow: max(v for o, v in models if o == ow) for ow in entered}
     pending = [(ow, len(ws)) for ow, ws in reloads.items() if ow in newest and len(ws) > newest[ow]]
     nodes, grid, scores, h2h = rating.rate(weekends, version_of, pending)
     latest = dict(newest, **dict(pending))
+    scores["absolute"] = {n: limit.get(n, (None, None, None)) for n in nodes}
+    shown = [("absolute", "Absolute score")] + BENCH
     mean = lambda v, d=2: round(sum(v) / len(v), d) if v else None
-    out, before = [], {}
+    out, before, before_abs = [], {}, {}
     for ow, ver in nodes:       # sorted by team, then version
         md = models.get((ow, ver)) or {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0, "div": []}
         s, lo, hi, strength = scores["result"].get((ow, ver)) or (None,) * 4
@@ -287,8 +307,9 @@ def build(verbose=False):
                "index": s, "lo": lo, "hi": hi, "strength": strength,
                "delta": round(s - before[ow][1], 1) if ow in before and md["races"] else None,
                "prior_from": "v%d" % before[ow][0] if ow in before else None,
-               "scores": {k: scores[k][(ow, ver)][0] for k, _ in BENCH},
-               "ci": {k: scores[k][(ow, ver)][1:3] for k, _ in BENCH},
+               "scores": {k: scores[k][(ow, ver)][0] for k, _ in shown},
+               "ci": {k: scores[k][(ow, ver)][1:3] for k, _ in shown},
+               "abs_delta": round(scores["absolute"][(ow, ver)][0] - before_abs[ow], 1) if ow in before_abs and scores["absolute"][(ow, ver)][0] is not None else None,
                "stats": {"wins": sum(1 for p in cl if p == 1), "podiums": sum(1 for p in cl if p <= 3), "best": min(cl) if cl else None,
                          "avg_finish": mean(cl, 1), "dnq": sum(1 for p, x in zip(fin, md["div"]) if p is None or x == "B"), "dnf": sum(1 for p in fin if p == 0),
                          "quali_gap": mean(md["q"]), "pace_gap": mean(md["p"]),
@@ -299,6 +320,8 @@ def build(verbose=False):
             rec["pending"] = True
         else:
             before[ow] = (ver, s)
+            if scores["absolute"][(ow, ver)][0] is not None:
+                before_abs[ow] = scores["absolute"][(ow, ver)][0]
         out.append(rec)
     out.sort(key=lambda r: -r["index"])
     # car colours per team, newest race first (replay header carries name/owner/color for every car)
@@ -316,7 +339,7 @@ def build(verbose=False):
         if all(r["owner"] in colors for r in out):
             break
     res = {"bench_version": BENCH_VERSION, "generated": time.time(), "tracking_since": track_from, "colors": colors,
-           "benchmarks": [{"key": k, "name": n} for k, n in BENCH], "grid": grid, "active_races": rating.ACTIVE_RACES, "h2h": h2h,
+           "benchmarks": [{"key": k, "name": n} for k, n in shown], "grid": grid, "active_races": rating.ACTIVE_RACES, "h2h": h2h,
            "races": [{"id": m["race_id"], "name": m.get("name"), "type": m.get("type")} for m in races],
            "models": out}
     tmp = OUT + ".tmp"

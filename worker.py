@@ -3,13 +3,13 @@
 State lives in ./state (persisted between runs with actions/cache):
   state/reloads.json   deploy events [{id, w, owner, text}]   (live event buffer + race logs + manual marks)
   state/races/<id>/    per finished race: results.json (F1, F2 and F3), events.json (trimmed), bench_race.json, colors.json,
-                       divs.flag once its F2 and F3 results are in
+                       ref.json (ideal lap, start time, wetness by minute: absolute.py), divs.flag once its F2 and F3 results are in
   state/last_bench.sha  hash of the last uploaded bench.json (upload only on change: Blob write quota)
 Output: bench.json uploaded to the public Vercel Blob store (env BLOB_READ_WRITE_TOKEN).
 Manual names / version marks / prerelease results live in meta.json on the same store (written by the site's
 /api/bench-admin function); this worker reads only the marks from it.
 """
-import gzip, hashlib, json, os, shutil, sys, tempfile, time, urllib.error, urllib.request
+import bisect, gzip, hashlib, json, os, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE = os.environ.get("BENCH_STATE", os.path.join(HERE, "state"))
@@ -135,6 +135,10 @@ def score_race(rid):
         save(os.path.join(out, "bench_race.json"), m)
         save(os.path.join(out, "results.json"), res)
         save(os.path.join(out, "colors.json"), colors)
+        try:
+            make_ref(rid, ev, [gzip.open(os.path.join(tmp, "replay_%d.json.gz" % c["i"])).read() for c in idx.get("chunks", [])])
+        except Exception as e:          # solve_refs tries again
+            log("reference", rid, "failed:", repr(e))
         evs = ev.get("events", []) if isinstance(ev, dict) else []
         save(os.path.join(out, "events_reload.json"), [e for e in evs if e.get("kind") == "reload"])
         return m
@@ -177,6 +181,76 @@ def fill_divisions(t_end):
         log("added F2/F3 results to", got, "races")
 
 
+def make_ref(rid, ev=None, chunks=None):
+    """What the absolute score needs to know about a race: start time, wetness by minute, track shape (ideal lap to follow)."""
+    ev = ev or get("/api/replay/%s/events" % rid, timeout=90)
+    start = next((e["w"] for e in ev.get("events", []) if e.get("kind") == "start"), None)
+    if start is None:
+        return
+    if chunks is None:
+        idx = get("/api/replay/" + rid)
+        chunks = (get("/api/replay/%s/%d" % (rid, c["i"]), raw=True, timeout=90) for c in idx.get("chunks", [])
+                  if (c.get("w0") or start) > start - 90)
+    wx = []
+    for b in chunks:                   # one sample per 60 s chunk is plenty: wetness moves slowly
+        for line in b.split(b"\n", 6)[:6]:
+            try:
+                f = json.loads(line)
+            except ValueError:
+                continue
+            if f.get("ph") == "race" and "w" in f:
+                wx.append((f["w"], (f.get("wx") or [0, 0])[1]))
+                break
+    wx.sort()
+    ws = [w for w, _ in wx]
+    wet = [round(wx[min(len(wx) - 1, bisect.bisect_left(ws, start + 60 * i))][1], 2) for i in range(int((ws[-1] - start) // 60) + 1)] if wx else [0.0]
+    tr = get("/api/replay/%s/track" % rid, timeout=60)
+    d = os.path.join(RACES, rid)
+    save(os.path.join(d, "track.json"), {"centerline": tr["centerline"]})
+    save(os.path.join(d, "ref.json"), {"ideal": None, "start": round(start, 1), "wet": wet})
+
+
+def solve_refs(t_end):
+    """Fill in missing references, then solve the ideal lap of each new track (about 20 s; the solver's libraries are
+    only installed when there is something to solve)."""
+    known, errors = set(load(os.path.join(HERE, "history.json"), {})), 0
+    for rid in sorted(os.listdir(RACES), reverse=True):
+        d = os.path.join(RACES, rid)
+        p, tp = os.path.join(d, "ref.json"), os.path.join(d, "track.json")
+        if rid in known or not os.path.exists(os.path.join(d, "bench_race.json")):
+            continue
+        ref = load(p, None)
+        if (ref and ref.get("ideal")) or os.path.exists(os.path.join(d, "noref.flag")):
+            continue
+        if time.time() > t_end or errors >= 3:
+            log("more ideal laps next tick")
+            break
+        try:
+            if ref is None:
+                make_ref(rid)
+                ref = load(p, None)
+                if ref is None:
+                    open(os.path.join(d, "noref.flag"), "w").close()
+                    continue
+            try:
+                import numba, scipy  # noqa: F401
+            except ImportError:
+                subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "numba", "scipy"], check=True, timeout=240)
+            out = os.path.join(d, "ideal.json")
+            subprocess.run([sys.executable, os.path.join(HERE, "ideal.py"), tp, out], check=True, timeout=300)
+            save(p, dict(ref, ideal=load(out, None)))
+            os.remove(tp); os.remove(out)
+            log("ideal lap", rid)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):    # the replay has expired
+                open(os.path.join(d, "noref.flag"), "w").close()
+            errors += 1
+            log("ideal lap", rid, "failed:", repr(e))
+        except Exception as e:
+            errors += 1
+            log("ideal lap", rid, "failed:", repr(e))
+
+
 def build_bench(reloads, marks):
     """Lay the state out the way bench.build() reads a recorder data dir, then build."""
     tmp = tempfile.mkdtemp(prefix="bench_")
@@ -187,6 +261,8 @@ def build_bench(reloads, marks):
                 continue
             os.makedirs(dst)
             shutil.copy(os.path.join(src, "results.json"), dst)
+            if os.path.exists(os.path.join(src, "ref.json")):
+                shutil.copy(os.path.join(src, "ref.json"), dst)
             br = load(os.path.join(src, "bench_race.json"), {})
             if br.get("race_id") != rid:   # repair races saved under a temp-folder id (6 Dec bug: negative race results)
                 br["race_id"] = rid
@@ -274,6 +350,7 @@ def main():
     save(os.path.join(STATE, "reloads.json"), reloads)
     save(os.path.join(STATE, "gone.json"), sorted(gone))
     fill_divisions(t_end)
+    solve_refs(t_end)
     try:
         send_pushes(new_reloads)
     except Exception as e:

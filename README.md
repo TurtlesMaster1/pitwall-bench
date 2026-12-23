@@ -9,11 +9,15 @@ Benchmark worker for the PITWALL 2D site's Benchmarks page. Every 5 minutes (Git
 State persists between runs in the Actions cache. Manual names, version marks and prerelease results are
 kept in `meta.json` on the same store, written by the site's `/api/bench-admin` function.
 
-## Scoring (Benchmark v4, 22 Dec 2026)
+## Scoring (Benchmark v4.2, 23 Dec 2026)
 
 `rating.py` fits one strength per model (team code version) over every race at once, from who finished ahead of whom.
 The Driving Index is the chance of finishing ahead of a typical team on the current grid. Qualifying, race pace,
 racecraft and clean racing are rated the same way and shown beside it, not averaged in.
 
-`py -3 backtest.py <recorder data dir>` predicts each race from earlier races only and compares with v3
-(246 races: log loss 0.295 vs 0.351, favourite ahead 89.7% vs 87.5%). Rerun it before changing the constants in `rating.py`.
+F1, F2 and F3 are rated together. `python backtest.py <data dir>` predicts each race from earlier races only
+(favourite ahead: F1 85%, F2 90%, F3 80%). Rerun it before changing the constants in `rating.py`.
+
+The absolute score (`absolute.py`) uses no opponent: laps driven as a share of the laps a perfect car would do in the same
+time, track and weather. `ideal.py` solves the perfect lap once per track (numba and scipy, installed by the worker only when
+there is a new track); `history.json` holds the solved races up to 26 Dec (game date). `backtest_absolute.py` tests it.
