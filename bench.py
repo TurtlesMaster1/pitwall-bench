@@ -7,6 +7,8 @@ Driving Index (v4) = chance of finishing ahead of a team on the current grid, fr
 The four skill scores use the same fit on other outcomes and explain the index; they are not averaged into it:
   quali        faster qualifying lap                   race_pace    faster best race lap
   engagement   larger share of wheel-to-wheel passes   clean        fewer incidents per lap
+F1, F2 and F3 are rated together. F2 and F3 publish results and qualifying but no replays, so racecraft and clean
+racing come from F1 races only.
 See rating.py for the model and backtest.py for how it was tested.
 Per-race metrics are cached in data/<race>/bench_race.json.
 """
@@ -18,7 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 OUT = os.path.join(HERE, "bench.json")
 METRIC_VER = 3
-BENCH_VERSION = 4   # v1 per-race averages; v2 shrinkage; v3 + race result, prior = previous version; v4 learned, opponent-adjusted ratings (22 Dec 2026)
+BENCH_VERSION = 4.1  # v1 per-race averages; v2 shrinkage; v3 + race result, prior = previous version; v4 learned, opponent-adjusted ratings (22 Dec 2026); v4.1 + F2 and F3
 BENCH = [("quali", "Qualifying"), ("race_pace", "Race pace"), ("engagement", "Racecraft"), ("clean", "Clean racing")]
 
 QUALI_RE = re.compile(r"^QUALI (\S+): (?:(\d+):)?(\d+(?:\.\d+)?)$")
@@ -150,6 +152,40 @@ def passes(d, res):
     return made, lost
 
 
+def with_divisions(m, res):
+    """(metrics, {division: rows}) for one race weekend, from the F1 metrics and the full /api/results answer.
+    Adds F2 and F3 teams to the metrics. "B" is Race B, the race for teams that missed the F1 grid before divisions."""
+    rows = lambda k: (res.get(k) or {}).get("rows") or []
+    b = rows("race_b")
+    era = (res.get("race_b") or {}).get("division") == "F2" or bool(rows("f3"))
+    groups = {d: r for d, r in (("F1", rows("results")), ("F2" if era else "B", b), ("F3", rows("f3"))) if r}
+    own = {o: dict(rec) for o, rec in m["owners"].items()}
+    m = dict(m, owners=own)
+    f1 = {r["owner"] for r in groups.get("F1", [])}
+    m["dnq"] = [] if era else sorted(({o for o, rec in own.items() if "quali_t" in rec} | {r["owner"] for r in b}) - f1)
+    if era:
+        for k in ("race_b_quali", "f3_quali"):
+            for car, t in ((res.get(k) or {}).get("times") or {}).items():
+                if t:
+                    rec = own.setdefault(owner_of(car), {})
+                    rec["quali_t"] = round(min(rec.get("quali_t", 1e9), t), 3)
+    best = {}
+    for d, rr in groups.items():
+        for o in {r["owner"] for r in rr}:
+            own.setdefault(o, {}).update(div=d, pos=[r.get("pos") if r.get("classified") else None for r in rr if r["owner"] == o])
+        for r in rr:
+            if r.get("best"):
+                best[r["owner"]] = min(best.get(r["owner"], 1e9), r["best"])
+    # every division drives the same track at the same time, so gaps are to the fastest car of the weekend
+    pole = min((rec["quali_t"] for rec in own.values() if "quali_t" in rec), default=None)
+    for o, rec in own.items():
+        if "quali_t" in rec:
+            rec["quali"] = 100.0 * pole / rec["quali_t"]
+        if o in best:
+            rec["race_pace"] = 100.0 * min(best.values()) / best[o]
+    return m, groups
+
+
 def load_reloads():
     p = os.path.join(DATA, "reloads.jsonl")
     out = {}
@@ -200,49 +236,53 @@ def build(verbose=False):
     p = os.path.join(DATA, "reloads_since.txt")
     if os.path.exists(p):
         track_from = float(open(p).read().strip() or 0) or None
-    rows_of = {}
+    weekends = []
     for m in races:
+        if m.get("w") is None:
+            continue
         try:
-            rows_of[m["race_id"]] = json.load(open(os.path.join(DATA, m["race_id"], "results.json")))["results"].get("rows") or []
-        except (OSError, ValueError, KeyError):
-            rows_of[m["race_id"]] = []
-    races = [m for m in races if m.get("w") is not None]
+            res = json.load(open(os.path.join(DATA, m["race_id"], "results.json")))
+        except (OSError, ValueError):
+            res = {}
+        weekends.append(with_divisions(m, res))
+    races = [m for m, _ in weekends]
 
     def version_of(ow, m):
         return sum(1 for w in reloads.get(ow, []) if w < m["w"])
 
     # what each model actually did, in plain units (the scores come from rating.py)
-    models, entered = {}, set()
-    for m in races:
-        fastest = min((r["best"] for r in rows_of[m["race_id"]] if r.get("best")), default=None)
+    models, entered, division = {}, set(), {}
+    for m, groups in weekends:
         for ow, rec in m["owners"].items():
             ver = version_of(ow, m)
             entered.add(ow)
-            md = models.setdefault((ow, ver), {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0})
+            md = models.setdefault((ow, ver), {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0, "div": []})
             md["races"].append(m["race_id"])
+            division[ow] = rec.get("div") or division.get(ow)
+            md["div"].append(rec.get("div"))
             ps = [p for p in rec.get("pos", []) if p]
             md["fin"].append(min(ps) if ps else (0 if rec.get("pos") else None))      # 0 = no car classified, None = did not qualify
             if "quali" in rec:
-                md["q"].append(100.0 * (100.0 / rec["quali"] - 1))                      # % off pole
-            if "race_pace" in rec and fastest:
-                md["p"].append(100.0 * (100.0 / rec["race_pace"] - 1))                  # % off the race's fastest lap
+                md["q"].append(100.0 * (100.0 / rec["quali"] - 1))                      # % off the weekend's fastest qualifying lap
+            if "race_pace" in rec:
+                md["p"].append(100.0 * (100.0 / rec["race_pace"] - 1))                  # % off the weekend's fastest race lap
             md["pm"] += rec.get("passes_made", 0); md["pl"] += rec.get("passes_lost", 0); md["inc"] += rec.get("incidents", 0)
-            md["laps"] += sum(r.get("laps") or 0 for r in rows_of[m["race_id"]] if r["owner"] == ow)
+            md["laps"] += sum(r.get("laps") or 0 for r in groups.get("F1", []) if r["owner"] == ow)   # incidents are only known for F1
     newest = {ow: max(v for o, v in models if o == ow) for ow in entered}
     pending = [(ow, len(ws)) for ow, ws in reloads.items() if ow in newest and len(ws) > newest[ow]]
-    nodes, grid, scores, h2h = rating.rate([(m, rows_of[m["race_id"]]) for m in races], version_of, pending)
+    nodes, grid, scores, h2h = rating.rate(weekends, version_of, pending)
     latest = dict(newest, **dict(pending))
     mean = lambda v, d=2: round(sum(v) / len(v), d) if v else None
     out, before = [], {}
     for ow, ver in nodes:       # sorted by team, then version
-        md = models.get((ow, ver)) or {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0}
+        md = models.get((ow, ver)) or {"races": [], "fin": [], "q": [], "p": [], "pm": 0, "pl": 0, "inc": 0, "laps": 0, "div": []}
         s, lo, hi, strength = scores["result"].get((ow, ver)) or (None,) * 4
         if s is None:
             continue
         ws, fin = reloads.get(ow, []), md["fin"]
         cl = [p for p in fin if p]
         rec = {"id": "%s/v%d" % (ow, ver), "owner": ow, "ver": ver, "since": ws[ver - 1] if ver else None,
-               "latest": ver == latest[ow], "active": ow in grid, "n_races": len(md["races"]),
+               "latest": ver == latest[ow], "active": ow in grid, "div": division.get(ow), "n_races": len(md["races"]),
                "first": md["races"][0] if md["races"] else None, "last": md["races"][-1] if md["races"] else None,
                "index": s, "lo": lo, "hi": hi, "strength": strength,
                "delta": round(s - before[ow][1], 1) if ow in before and md["races"] else None,
@@ -250,10 +290,11 @@ def build(verbose=False):
                "scores": {k: scores[k][(ow, ver)][0] for k, _ in BENCH},
                "ci": {k: scores[k][(ow, ver)][1:3] for k, _ in BENCH},
                "stats": {"wins": sum(1 for p in cl if p == 1), "podiums": sum(1 for p in cl if p <= 3), "best": min(cl) if cl else None,
-                         "avg_finish": mean(cl, 1), "dnq": sum(1 for p in fin if p is None), "dnf": sum(1 for p in fin if p == 0),
+                         "avg_finish": mean(cl, 1), "dnq": sum(1 for p, x in zip(fin, md["div"]) if p is None or x == "B"), "dnf": sum(1 for p in fin if p == 0),
                          "quali_gap": mean(md["q"]), "pace_gap": mean(md["p"]),
                          "inc10": round(10.0 * md["inc"] / md["laps"], 2) if md["laps"] else None},
-               "passes_made": md["pm"], "passes_lost": md["pl"], "incidents": md["inc"], "finishes": fin[-20:]}
+               "passes_made": md["pm"], "passes_lost": md["pl"], "incidents": md["inc"], "finishes": fin[-20:], "finish_divs": md["div"][-20:],
+               "by_div": {d: [md["div"].count(d), sum(1 for p, x in zip(fin, md["div"]) if x == d and p == 1)] for d in sorted({x for x in md["div"] if x})}}
         if not md["races"]:
             rec["pending"] = True
         else:

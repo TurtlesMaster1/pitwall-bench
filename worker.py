@@ -2,7 +2,8 @@
 
 State lives in ./state (persisted between runs with actions/cache):
   state/reloads.json   deploy events [{id, w, owner, text}]   (live event buffer + race logs + manual marks)
-  state/races/<id>/    per finished race: results.json, events.json (trimmed), bench_race.json, colors.json
+  state/races/<id>/    per finished race: results.json (F1, F2 and F3), events.json (trimmed), bench_race.json, colors.json,
+                       divs.flag once its F2 and F3 results are in
   state/last_bench.sha  hash of the last uploaded bench.json (upload only on change: Blob write quota)
 Output: bench.json uploaded to the public Vercel Blob store (env BLOB_READ_WRITE_TOKEN).
 Manual names / version marks / prerelease results live in meta.json on the same store (written by the site's
@@ -141,6 +142,41 @@ def score_race(rid):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+DIV_KEYS = ("race_b", "race_b_quali", "f3", "f3_quali")
+
+
+def fill_divisions(t_end):
+    """F2 and F3 often finish after the F1 race was saved: fetch their results until both are in, or 3 hours have passed."""
+    got = errors = 0
+    for rid in sorted(os.listdir(RACES), reverse=True):
+        d = os.path.join(RACES, rid)
+        flag, m = os.path.join(d, "divs.flag"), load(os.path.join(d, "bench_race.json"), None)
+        if m is None or os.path.exists(flag):
+            continue
+        if time.time() > t_end or errors >= 3:
+            log("more F2/F3 results next tick")
+            break
+        p = os.path.join(d, "results.json")
+        res = load(p, {})
+        full = lambda: all((res.get(k) or {}).get("rows") for k in ("race_b", "f3"))
+        if not full():
+            try:
+                new = get("/api/results?race=" + rid)
+            except Exception as e:
+                log("F2/F3 results", rid, "failed:", repr(e))
+                errors += 1
+                continue
+            add = {k: new[k] for k in DIV_KEYS if new.get(k) and new[k] != res.get(k)}
+            if add:
+                res.update(add)
+                save(p, res)
+                got += 1
+        if full() or time.time() - (m.get("w") or 0) > 3 * 3600:
+            open(flag, "w").close()
+    if got:
+        log("added F2/F3 results to", got, "races")
+
+
 def build_bench(reloads, marks):
     """Lay the state out the way bench.build() reads a recorder data dir, then build."""
     tmp = tempfile.mkdtemp(prefix="bench_")
@@ -237,6 +273,7 @@ def main():
             log("race", rid, "failed:", repr(e))
     save(os.path.join(STATE, "reloads.json"), reloads)
     save(os.path.join(STATE, "gone.json"), sorted(gone))
+    fill_divisions(t_end)
     try:
         send_pushes(new_reloads)
     except Exception as e:

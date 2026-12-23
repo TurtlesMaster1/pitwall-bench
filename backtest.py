@@ -1,6 +1,9 @@
-"""Walk-forward test of the rating model: predict each race from earlier races only, compare with Benchmark v3.
+"""Walk-forward test of the rating model: predict each race from earlier races only.
 
-  py -3 backtest.py <recorder data dir> [first race to predict] [races per refit]
+  py -3 backtest.py <data dir> [first race to predict] [races per refit]
+
+Compares the rating fitted on F1, F2 and F3 with the same rating fitted on F1 alone, and with Benchmark v3 (F1 only).
+<data dir>/<race>/results.json must hold the full /api/results answer for F2 and F3 to count.
 
 Reported per pair of teams in a race: log loss (lower is better) and how often the favourite finished ahead.
 v3's index is not a probability, so it gets the scale that suits it best in hindsight (an advantage v4 doesn't get).
@@ -19,12 +22,17 @@ for rid in sorted(os.listdir(DATA)):
     if os.path.exists(os.path.join(p, "done.flag")) and os.path.exists(os.path.join(p, "bench_race.json")):
         m = json.load(open(os.path.join(p, "bench_race.json")))
         if m.get("w") is not None:
-            races.append((m, json.load(open(os.path.join(p, "results.json")))["results"].get("rows") or []))
+            races.append((m, json.load(open(os.path.join(p, "results.json")))))
 version = lambda o, m: sum(1 for w in rel.get(o, []) if w < m["w"])
-nodes = sorted({(o, version(o, m)) for m, _ in races for o in m["owners"]})
+full = [bench.with_divisions(m, res) for m, res in races]
+races = [(m, (res.get("results") or {}).get("rows") or []) for m, res in races]      # what v3 saw
+nodes = sorted({(o, version(o, m)) for m, _ in full for o in m["owners"]})
 ix = {k: i for i, k in enumerate(nodes)}
 prev = [ix[nodes[i - 1]] if i and nodes[i - 1][0] == nodes[i][0] else None for i in range(len(nodes))]
-D = [[(ix[(a, version(a, m))], ix[(b, version(b, m))], w) for a, b, w in rating.duels(m, rr, "result")] for m, rr in races]
+node = lambda ds, m: [(ix[(a, version(a, m))], ix[(b, version(b, m))], w) for a, b, w in ds]
+D = [node(rating.duels(m, g, "result"), m) for m, g in full]                                 # every division
+F1 = [node(rating.duels(m, {d: r for d, r in g.items() if d == "F1"}, "result"), m) for m, g in full]
+BY = {d: [node(rating.pairs(rating.finishes(g.get(d, []))), m) for m, g in full] for d in ("F1", "F2", "F3")}
 
 
 def v3_index(upto, PR=5, K=("result", "quali", "race_pace", "engagement", "clean")):
@@ -59,29 +67,38 @@ def v3_index(upto, PR=5, K=("result", "quali", "race_pace", "engagement", "clean
     return out
 
 
-def evaluate(pred, scale=1.0):
+def evaluate(pred, D, scale=1.0):
     ll, acc = [], []
     for r, th in pred.items():
         if D[r]:
             a, b, w = (np.array(c) for c in zip(*D[r]))
             p = np.clip(rating.sig(scale * (th[a] - th[b])), 1e-6, 1 - 1e-6)
             ll.append(-(w * np.log(p) + (1 - w) * np.log(1 - p)).mean())
-            acc.append(((p > .5) == (w > .5))[w != .5].mean())
+            acc += [((p > .5) == (w > .5))[w != .5].mean()] if (w != .5).any() else []
     return float(np.mean(ll)), float(np.mean(acc))
 
 
-H0, th, v4, v3 = rating.prior_precision(prev), None, {}, {}
+H0, t1, t2, new, only, v3 = rating.prior_precision(prev), None, None, {}, {}, {}
+agg = lambda X, n: rating.aggregate([d for r in X[:n] for d in r], len(nodes))
 for ri in range(START, len(races), STEP):
-    th, _ = rating.fit(rating.aggregate([d for r in D[:ri] for d in r], len(nodes)), H0, th=th)
+    t1, _ = rating.fit(agg(D, ri), H0, th=t1)
+    t2, _ = rating.fit(agg(F1, ri), H0, th=t2)
     old = v3_index(ri)
     for r in range(ri, min(ri + STEP, len(races))):
-        v4[r], v3[r] = th, old
-print("%d races predicted" % len(v4))
-print("v4 log loss %.4f  favourite ahead %.1f%%" % (lambda x: (x[0], 100 * x[1]))(evaluate(v4)))
-b = min((evaluate(v3, s) + (s,)) for s in (.02, .04, .06, .08, .1, .12, .15, .2, .25, .3))
-print("v3 log loss %.4f  favourite ahead %.1f%%  (best scale %.2f)" % (b[0], 100 * b[1], b[2]))
-P = np.concatenate([rating.sig(v4[r][[d[0] for d in D[r]]] - v4[r][[d[1] for d in D[r]]]) for r in v4 if D[r]])
-W = np.concatenate([[d[2] for d in D[r]] for r in v4 if D[r]])
+        new[r], only[r], v3[r] = t1, t2, old
+line = lambda name, x: print("  %-24s log loss %.4f  favourite ahead %.1f%%" % (name, x[0], 100 * x[1]))
+for d in ("F1", "F2", "F3"):
+    n = sum(1 for r in new if BY[d][r])
+    if n:
+        print("%s: %d races predicted" % (d, n))
+        line("rated on all divisions", evaluate(new, BY[d]))
+        line("rated on F1 alone", evaluate(only, BY[d]))
+b = min((evaluate(v3, F1, s) + (s,)) for s in (.02, .04, .06, .08, .1, .12, .15, .2, .25, .3))
+print("F1 including teams that failed to qualify")
+line("rated on all divisions", evaluate(new, F1)); line("rated on F1 alone", evaluate(only, F1)); line("v3 (best scale %.2f)" % b[2], b)
+P = np.concatenate([rating.sig(new[r][[d[0] for d in D[r]]] - new[r][[d[1] for d in D[r]]]) for r in new if D[r]])
+W = np.concatenate([[d[2] for d in D[r]] for r in new if D[r]])
+print("calibration, all divisions")
 for lo in np.arange(0, 1, .1):
     q = (P >= lo) & (P < lo + .1)
     print("  predicted %3.0f%%  happened %3.0f%%  (%d pairs)" % (100 * P[q].mean(), 100 * W[q].mean(), q.sum()))
