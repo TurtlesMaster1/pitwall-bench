@@ -3,15 +3,15 @@ on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch: {}
-concurrency:
-  group: bench-tick
-  cancel-in-progress: false
 permissions:
   contents: read
 jobs:
   tick:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    concurrency:
+      group: bench-tick
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,3 +38,36 @@ jobs:
         with:
           path: state
           key: state-${{ github.run_id }}
+  # its own job: scoring a finished race takes minutes, just when the qualifying reminder is due
+  reminders:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: reminders
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install libraries
+        run: pip install --quiet pywebpush==2.0.3 numpy
+      - name: Restore sent list
+        uses: actions/cache/restore@v4
+        with:
+          path: state/reminders.json
+          key: reminders-${{ github.run_id }}
+          restore-keys: reminders-
+      - name: Remind
+        id: remind
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          VAPID_PRIVATE: ${{ secrets.VAPID_PRIVATE }}
+          PUSH_SUBS_PATH: ${{ secrets.PUSH_SUBS_PATH }}
+        run: python -u reminders.py
+      - name: Save sent list
+        if: always() && steps.remind.outputs.changed == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: state/reminders.json
+          key: reminders-${{ github.run_id }}

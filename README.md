@@ -9,6 +9,11 @@ Benchmark worker for the PITWALL 2D site's Benchmarks page. Every 5 minutes (Git
 State persists between runs in the Actions cache. Manual names, version marks and prerelease results are
 kept in `meta.json` on the same store, written by the site's `/api/bench-admin` function.
 
+## Push notifications
+
+`push.py` sends Web Push to the browsers subscribed on the site, by topic. The worker sends `uploads`. A second job in the same
+workflow, `reminders.py`, sends `quali` and `lights` about 5 minutes before qualifying and before lights out.
+
 ## Scoring (Benchmark v4.2, 23 Dec 2026)
 
 `rating.py` fits one strength per model (team code version) over every race at once, from who finished ahead of whom.

@@ -19,6 +19,7 @@ UA = {"User-Agent": "pitwall-bench-worker"}
 sys.path.insert(0, HERE)
 import bench  # noqa: E402
 import blobstore  # noqa: E402
+import push  # noqa: E402
 
 
 def log(*a):
@@ -66,42 +67,10 @@ def add_reloads(reloads, events, src):
 
 
 def send_pushes(new):
-    """Web Push to every subscribed browser for uploads seen in the last 30 min (env VAPID_PRIVATE, PUSH_SUBS_PATH)."""
-    priv, path = os.environ.get("VAPID_PRIVATE"), os.environ.get("PUSH_SUBS_PATH")
-    fresh = [r for r in new if time.time() - r["w"] < 1800]
-    if not fresh or not priv or not path:
-        return
-    try:
-        from pywebpush import webpush, WebPushException
-    except ImportError:
-        log("pywebpush missing: no pushes"); return
-    subs = blobstore.get_json(path, default=[]) or []
-    if not subs:
-        return
-    dead = set()
-    for r in fresh:
-        o = r["owner"]
-        mid = "mid-session" in r.get("text", "")
-        payload = json.dumps({"title": "%s uploaded a new script%s" % (o[:1].upper() + o[1:], " mid-race" if mid else ""),
-                              "body": "It's a new model on the PITWALL Benchmarks page.", "tag": "pw-upload-" + o, "url": "/#bench"})
-        for s in subs:
-            if s["endpoint"] in dead:
-                continue
-            try:
-                webpush(subscription_info={"endpoint": s["endpoint"], "keys": s["keys"]}, data=payload,
-                        vapid_private_key=priv, vapid_claims={"sub": "mailto:noreply@pitwall.invalid"}, ttl=1800, timeout=10)
-            except WebPushException as e:
-                code = getattr(getattr(e, "response", None), "status_code", None)
-                if code in (404, 410):
-                    dead.add(s["endpoint"])
-                else:
-                    log("push failed:", code, str(e)[:120])
-            except Exception as e:
-                log("push error:", repr(e)[:120])
-    log("pushed", len(fresh), "upload(s) to", len(subs) - len(dead), "browser(s)")
-    if dead:
-        blobstore.put_json(path, [s for s in subs if s["endpoint"] not in dead], max_age=60)
-        log("removed", len(dead), "expired subscription(s)")
+    """Web Push to the browsers subscribed to uploads, for uploads seen in the last 30 min."""
+    push.send("uploads", [{"title": "%s uploaded a new script%s" % (r["owner"][:1].upper() + r["owner"][1:], " mid-race" if "mid-session" in r.get("text", "") else ""),
+                           "body": "It's a new model on the PITWALL Benchmarks page.", "tag": "pw-upload-" + r["owner"], "url": "/#bench"}
+                          for r in new if time.time() - r["w"] < 1800], ttl=1800, log=log)
 
 
 def score_race(rid):
